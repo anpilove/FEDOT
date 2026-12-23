@@ -1,3 +1,4 @@
+import time
 from datetime import timedelta
 from typing import Iterable, Sequence, Type, Union
 
@@ -18,6 +19,7 @@ from fedot.core.optimisers.objective.metrics_objective import MetricsObjective
 from fedot.core.pipelines.adapters import PipelineAdapter
 from fedot.core.pipelines.pipeline_composer_requirements import PipelineComposerRequirements
 from fedot.core.pipelines.tuning.search_space import PipelineSearchSpace
+from fedot.core.pipelines.tuning.validity_tuner import ValidityAwareSimultaneousTuner
 from fedot.core.repository.metrics_repository import MetricIDType, MetricsEnum
 from fedot.core.repository.tasks import Task
 from fedot.utilities.define_metric_by_task import MetricByTask
@@ -25,7 +27,7 @@ from fedot.utilities.define_metric_by_task import MetricByTask
 
 class TunerBuilder:
     def __init__(self, task: Task):
-        self.tuner_class = SimultaneousTuner
+        self.tuner_class = ValidityAwareSimultaneousTuner
         self.cv_folds = None
         self.validation_blocks = None
         self.n_jobs = -1
@@ -106,8 +108,27 @@ class TunerBuilder:
         objective = MetricsObjective(self.metric, is_multi_objective=len(self.metric) > 1)
         data_splitter = DataSourceSplitter(self.cv_folds, validation_blocks=self.validation_blocks)
         data_producer = data_splitter.build(data)
+
+        # Wall-clock safety: bound every tuning trial by the tuning deadline so a
+        # single pathological configuration can never consume the whole budget.
+        # ``eval_deadline`` is an absolute monotonic timestamp shared by all
+        # trials of this tuner; combined with a bounded per-fold ``time_constraint``
+        # it guarantees the tuning stage cannot overrun its allotted time.
+        time_constraint = self.eval_time_constraint
+        eval_deadline = None
+        if self.timeout is not None:
+            timeout_seconds = max(0.0, self.timeout.total_seconds())
+            if timeout_seconds > 0:
+                eval_deadline = time.monotonic() + timeout_seconds
+                if time_constraint is None:
+                    cv_folds = max(1, int(self.cv_folds or 1))
+                    per_fold_seconds = min(timeout_seconds,
+                                           max(30.0, timeout_seconds / (cv_folds * 2)))
+                    time_constraint = timedelta(seconds=per_fold_seconds)
+
         objective_evaluate = PipelineObjectiveEvaluate(objective, data_producer,
-                                                       time_constraint=self.eval_time_constraint,
+                                                       time_constraint=time_constraint,
+                                                       eval_deadline=eval_deadline,
                                                        eval_n_jobs=self.n_jobs,  # because tuners are not parallelized
                                                        validation_blocks=data_splitter.validation_blocks)
         tuner = self.tuner_class(objective_evaluate=objective_evaluate,
