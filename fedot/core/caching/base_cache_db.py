@@ -29,11 +29,18 @@ class BaseCacheDB:
                  custom_pid=None):
         self._main_table = main_table
         self._db_suffix = f'.{main_table}_db'
-        if cache_dir is None or Path(cache_dir).samefile(default_fedot_data_dir()):
-            self.db_path = Path(default_fedot_data_dir())
+        default_dir = Path(default_fedot_data_dir())
+        if cache_dir is None:
+            self.db_path = default_dir
             self._del_prev_temps()
         else:
-            self.db_path = Path(cache_dir)
+            cache_path = Path(cache_dir)
+            cache_path.mkdir(parents=True, exist_ok=True)
+            if cache_path.samefile(default_dir):
+                self.db_path = default_dir
+                self._del_prev_temps()
+            else:
+                self.db_path = cache_path
 
         pid = custom_pid if custom_pid is not None else os.getpid()
         self.db_path = self.db_path.joinpath(f'cache_{pid}').with_suffix(self._db_suffix)
@@ -47,7 +54,9 @@ class BaseCacheDB:
         """
         Opens a connection to the cache DB, waiting `DB_LOCK_TIMEOUT` for a lock held by a parallel worker.
         """
-        return sqlite3.connect(self.db_path, timeout=DB_LOCK_TIMEOUT)
+        conn = sqlite3.connect(self.db_path, timeout=DB_LOCK_TIMEOUT)
+        conn.execute(f'PRAGMA busy_timeout={DB_LOCK_TIMEOUT * 1000};')
+        return conn
 
     def get_effectiveness(self) -> Optional[Tuple[int, int, int, int]]:
         """
@@ -108,12 +117,13 @@ class BaseCacheDB:
             except ValueError:
                 pid = -1  # old format cache name, remove this line somewhere in the future
             if pid not in psutil.pids():
-                try:
-                    file.unlink()
-                except FileNotFoundError:
-                    pass  # it means another process have already killed it
-                except PermissionError:
-                    pass  # the same
+                for candidate in (file, Path(f'{file}-wal'), Path(f'{file}-shm')):
+                    try:
+                        candidate.unlink()
+                    except FileNotFoundError:
+                        pass  # it means another process have already killed it
+                    except PermissionError:
+                        pass  # the same
 
     def _inc_eff(self, cur: sqlite3.Cursor, col: str, inc_val: int = 1):
         """

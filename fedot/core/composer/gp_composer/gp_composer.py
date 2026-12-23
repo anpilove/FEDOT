@@ -1,6 +1,7 @@
 import csv
 import os
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 from typing import Collection, Optional, Sequence, Tuple, Union
 from uuid import uuid4
 
@@ -64,14 +65,25 @@ class GPComposer(Composer):
             raise ValueError(f'Unknown parallelization_mode: {parallelization_mode}')
 
         # Define objective function
+        time_constraint = self.composer_requirements.max_graph_fit_time
+        eval_deadline = None
+        if self.composer_requirements.timeout is not None:
+            timeout_seconds = max(0.0, self.composer_requirements.timeout.total_seconds())
+            eval_deadline = time.monotonic() + timeout_seconds
+            if time_constraint is None and timeout_seconds > 0:
+                cv_folds = max(1, int(self.composer_requirements.cv_folds or 1))
+                per_fold_seconds = min(timeout_seconds, max(30.0, timeout_seconds / (cv_folds * 2)))
+                time_constraint = timedelta(seconds=per_fold_seconds)
+
         objective_evaluator = PipelineObjectiveEvaluate(objective=self.optimizer.objective,
                                                         data_producer=data_producer,
-                                                        time_constraint=self.composer_requirements.max_graph_fit_time,
+                                                        time_constraint=time_constraint,
                                                         operations_cache=self.operations_cache,
                                                         preprocessing_cache=self.preprocessing_cache,
                                                         predictions_cache=self.predictions_cache,
                                                         validation_blocks=data_splitter.validation_blocks,
-                                                        eval_n_jobs=n_jobs_for_evaluation)
+                                                        eval_n_jobs=n_jobs_for_evaluation,
+                                                        eval_deadline=eval_deadline)
         objective_function = objective_evaluator.evaluate
 
         # Define callback for computing intermediate metrics if needed
@@ -95,7 +107,13 @@ class GPComposer(Composer):
         multi_objective = self.optimizer.objective.is_multi_objective
         best_pipelines = [adapter.restore(graph) for graph in opt_result]
         if not best_pipelines:
-            return None, []
+            initial = getattr(self.optimizer, 'initial_graphs', None) or []
+            if initial:
+                best_pipelines = [g if isinstance(g, Pipeline) else adapter.restore(g) for g in initial]
+                self.log.warning('GP composition reached deadline before evaluating a candidate; '
+                                 'falling back to initial assumption.')
+            else:
+                return None, []
         chosen_best_pipeline = best_pipelines if multi_objective else best_pipelines[0]
         return chosen_best_pipeline, best_pipelines
 
