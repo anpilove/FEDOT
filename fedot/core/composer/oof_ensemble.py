@@ -25,6 +25,7 @@ from sklearn.model_selection import KFold, StratifiedKFold
 from sklearn.preprocessing import LabelEncoder
 
 from fedot.core.data.data import InputData
+from fedot.core.pipelines.calibration import apply_temperature, fit_temperature_scaling
 from fedot.core.pipelines.pipeline import Pipeline
 from fedot.core.repository.tasks import TaskTypesEnum
 
@@ -66,7 +67,7 @@ def _weighted_label_vote(label_matrix: np.ndarray, weights: np.ndarray) -> np.nd
 
 
 def _blend_predictions(members: Sequence[Pipeline], weights: np.ndarray, task,
-                       data: InputData, output_mode: str):
+                       data: InputData, output_mode: str, temperature: float = 1.0):
     """Blend member predictions into a single :class:`OutputData`."""
     task_type = task.task_type
     if task_type == TaskTypesEnum.classification:
@@ -83,6 +84,9 @@ def _blend_predictions(members: Sequence[Pipeline], weights: np.ndarray, task,
         row_sums = blended_probs.sum(axis=1, keepdims=True)
         row_sums[row_sums == 0.0] = 1.0
         blended_probs = blended_probs / row_sums
+        # Post-hoc temperature scaling fitted on the OOF blend (identity if T == 1).
+        if temperature is not None and abs(float(temperature) - 1.0) > 1e-12:
+            blended_probs = apply_temperature(blended_probs, temperature)
 
         if output_mode == 'labels':
             label_columns = [np.asarray(m.predict(data, output_mode='labels').predict).ravel()
@@ -121,7 +125,7 @@ class OOFGreedyEnsemble(Pipeline):
     """A fitted-on-demand weighted ensemble of pipelines produced by greedy OOF selection."""
 
     def __init__(self, pipelines: Sequence[Pipeline], weights: Sequence[float],
-                 task, base_pipeline: Optional[Pipeline] = None):
+                 task, base_pipeline: Optional[Pipeline] = None, temperature: float = 1.0):
         nodes = base_pipeline.nodes if base_pipeline is not None else ()
         super().__init__(nodes=nodes, use_input_preprocessing=False)
         self._templates = [deepcopy(p) for p in pipelines]
@@ -132,8 +136,16 @@ class OOFGreedyEnsemble(Pipeline):
         else:
             self.weights = np.full(len(pipelines), 1.0 / max(1, len(pipelines)))
         self._task = task
+        try:
+            temperature = float(temperature)
+        except (TypeError, ValueError):
+            temperature = 1.0
+        if not np.isfinite(temperature) or temperature <= 0.0:
+            temperature = 1.0
+        self.temperature = temperature
         self.pipelines: List[Pipeline] = []
-        self.ensemble_info = {'n_members': len(pipelines), 'weights': self.weights.tolist()}
+        self.ensemble_info = {'n_members': len(pipelines), 'weights': self.weights.tolist(),
+                              'temperature': self.temperature}
 
     @property
     def is_fitted(self) -> bool:
@@ -165,7 +177,8 @@ class OOFGreedyEnsemble(Pipeline):
         if not self.is_fitted:
             raise ValueError('Ensemble pipeline is not fitted yet')
         try:
-            return _blend_predictions(self.pipelines, self.weights, self._task, input_data, output_mode)
+            return _blend_predictions(self.pipelines, self.weights, self._task, input_data,
+                                      output_mode, temperature=self.temperature)
         except (ValueError, TypeError, KeyError, IndexError, RuntimeError, AttributeError) as ex:
             warnings.warn(f'OOF ensemble prediction failed ({ex}); using first member')
             return self.pipelines[0].predict(input_data, output_mode=output_mode)
@@ -353,5 +366,26 @@ def build_oof_greedy_ensemble(candidate_pipelines: Sequence[Pipeline], train_dat
 
     members = [kept[i] for i in nonzero]
     member_weights = weights[nonzero]
+
+    # Post-hoc temperature scaling reusing the OOF matrices already computed above
+    # (zero extra CV cost). Fitted only for classification and applied only when it
+    # strictly improves the OOF log-loss (identity fallback otherwise).
+    temperature = 1.0
+    if task.task_type == TaskTypesEnum.classification and y_int is not None:
+        blended_oof = np.zeros_like(oof_arrays[0])
+        for weight, oof in zip(weights, oof_arrays):
+            blended_oof += weight * oof
+        try:
+            fitted_t, cal_loss = fit_temperature_scaling(blended_oof, y_int)
+        except (ValueError, TypeError, RuntimeError, KeyError) as ex:
+            _log(f'OOF ensemble: temperature scaling skipped ({ex})')
+            fitted_t = 1.0
+        else:
+            if abs(fitted_t - 1.0) > 1e-12:
+                temperature = fitted_t
+                _log(f'OOF ensemble: temperature scaling T={temperature:.4f} '
+                     f'(OOF log_loss {best_score:.6f} -> {cal_loss:.6f})')
+
     _log(f'OOF ensemble: assembled {len(members)} members with OOF gain {gain:.6f}')
-    return OOFGreedyEnsemble(members, member_weights, task, base_pipeline=members[0])
+    return OOFGreedyEnsemble(members, member_weights, task, base_pipeline=members[0],
+                             temperature=temperature)
