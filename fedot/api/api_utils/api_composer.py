@@ -5,7 +5,7 @@ from typing import List, Optional, Sequence, Tuple, Union
 
 from golem.core.log import default_log
 from golem.core.optimisers.opt_history_objects.opt_history import OptHistory
-from golem.core.tuning.simultaneous import SimultaneousTuner
+from fedot.core.pipelines.tuning.validity_tuner import ValidityAwareSimultaneousTuner
 
 from fedot.api.api_utils.assumptions.assumptions_handler import AssumptionsHandler
 from fedot.api.api_utils.params import ApiParams
@@ -166,7 +166,7 @@ class ApiComposer:
         """ Launch tuning procedure for obtained pipeline by composer """
         timeout_for_tuning = abs(self.timer.determine_resources_for_tuning()) / 60
         tuner = (TunerBuilder(self.params.task)
-                 .with_tuner(SimultaneousTuner)
+                 .with_tuner(ValidityAwareSimultaneousTuner)
                  .with_metric(self.metrics[0])
                  .with_iterations(DEFAULT_TUNING_ITERATIONS_NUMBER)
                  .with_timeout(datetime.timedelta(minutes=timeout_for_tuning))

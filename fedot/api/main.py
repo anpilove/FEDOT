@@ -7,7 +7,7 @@ import pandas as pd
 from golem.core.dag.graph_utils import graph_structure
 from golem.core.log import Log, default_log
 from golem.core.optimisers.opt_history_objects.opt_history import OptHistory
-from golem.core.tuning.simultaneous import SimultaneousTuner
+from fedot.core.pipelines.tuning.validity_tuner import ValidityAwareSimultaneousTuner
 from golem.utilities.data_structures import ensure_wrapped_in_sequence
 from golem.visualisation.opt_viz_extra import visualise_pareto
 
@@ -248,7 +248,7 @@ class Fedot:
             metric = metric_name if metric_name else self.metrics[0]
 
             pipeline_tuner = (TunerBuilder(self.params.task)
-                              .with_tuner(SimultaneousTuner)
+                              .with_tuner(ValidityAwareSimultaneousTuner)
                               .with_cv_folds(cv_folds)
                               .with_n_jobs(n_jobs)
                               .with_metric(metric)
