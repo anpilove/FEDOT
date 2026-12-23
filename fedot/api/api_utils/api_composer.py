@@ -7,6 +7,7 @@ from golem.core.log import default_log
 from golem.core.optimisers.opt_history_objects.opt_history import OptHistory
 from fedot.core.pipelines.tuning.validity_tuner import ValidityAwareSimultaneousTuner
 
+from fedot.api.api_utils.assumptions.assumptions_builder import AssumptionsBuilder
 from fedot.api.api_utils.assumptions.assumptions_handler import AssumptionsHandler
 from fedot.api.api_utils.params import ApiParams
 from fedot.api.time import ApiTime
@@ -226,7 +227,7 @@ class ApiComposer:
         if reserve <= 0 or leader_pipeline is None:
             return None
         try:
-            candidates = self._collect_oof_candidates(gp_composer, leader_pipeline)
+            candidates = self._collect_oof_candidates(gp_composer, leader_pipeline, train_data)
         except (ValueError, TypeError, KeyError, AttributeError, IndexError) as ex:
             self.log.message(f'OOF ensemble candidate collection skipped: {ex}')
             return None
@@ -261,58 +262,134 @@ class ApiComposer:
             self.log.message('OOF greedy archive ensemble constructed over evaluated candidates')
         return ensemble
 
-    def _collect_oof_candidates(self, gp_composer, leader_pipeline, k_candidates: int = 5):
-        """Collect structurally diverse unfitted candidate pipelines (leader first)."""
+    def _collect_oof_candidates(self, gp_composer, leader_pipeline, train_data,
+                                k_candidates: int = 5):
+        """Collect structurally diverse unfitted candidate pipelines.
+
+        Candidates are drawn from the evaluated ``OptHistory`` individuals ranked by their
+        best CV fitness (best first) -- not by evaluation order -- while enforcing one
+        pipeline per operation family so the OOF archive ensemble blends genuinely
+        different learners. When the search produced fewer than two distinct families
+        (e.g. evolution was skipped on large tables, ``generations_after_initial == 0``),
+        the collection is supplemented with canonical diverse single-model pipelines from
+        the preset. Every supplement is still fitted and scored strictly inside the shared
+        ensemble deadline, so no extra wall-clock is consumed beyond the existing reserve.
+        """
         templates = []
         families = set()
+        seen = set()
         try:
             leader_template = deepcopy(leader_pipeline)
             leader_template.unfit()
             templates.append(leader_template)
+            seen.add(str(getattr(leader_template, 'graph', leader_template)))
             leader_family = self._pipeline_family(leader_template)
             if leader_family is not None:
                 families.add(leader_family)
         except (AttributeError, TypeError, ValueError) as ex:
             self.log.message(f'OOF ensemble: leader clone failed ({ex})')
+
+        individuals = self._ranked_history_individuals(gp_composer)
+        adapter = None
+        if individuals:
+            try:
+                adapter = gp_composer.optimizer.graph_generation_params.adapter
+            except (AttributeError, TypeError) as ex:
+                self.log.message(f'OOF ensemble: adapter unavailable ({ex})')
+        if adapter is not None:
+            for individual in individuals:
+                if len(templates) >= k_candidates + 1:
+                    break
+                graph = getattr(individual, 'graph', None)
+                if graph is None:
+                    continue
+                key = str(graph)
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    pipeline = adapter.restore(graph)
+                except (ValueError, TypeError, KeyError, AttributeError, IndexError) as ex:
+                    self.log.debug(f'OOF ensemble: cannot restore candidate ({ex})')
+                    continue
+                if pipeline is None:
+                    continue
+                family = self._pipeline_family(pipeline)
+                if family is not None and family in families:
+                    continue
+                if family is not None:
+                    families.add(family)
+                templates.append(pipeline)
+
+        if len(families) < 2:
+            templates.extend(self._supplement_diverse_candidates(train_data, families))
+        return templates
+
+    def _ranked_history_individuals(self, gp_composer):
+        """Return evaluated history individuals sorted by best fitness (best first).
+
+        Uses GOLEM's semantic ``Fitness`` ordering (``greater`` means ``better``),
+        which already accounts for the metric direction, so no manual min/max branch
+        is needed. Falls back to insertion order if ranking raises.
+        """
         history = getattr(gp_composer, 'history', None)
         if history is None:
-            return templates
-        try:
-            adapter = gp_composer.optimizer.graph_generation_params.adapter
-        except (AttributeError, TypeError) as ex:
-            self.log.message(f'OOF ensemble: adapter unavailable ({ex})')
-            return templates
+            return []
         individuals = []
         try:
             for generation in history.generations:
                 individuals.extend(list(generation))
-        except (AttributeError, TypeError):
-            individuals = []
-        seen = set()
-        for individual in reversed(individuals):
-            if len(templates) >= k_candidates + 1:
+        except (AttributeError, TypeError) as ex:
+            self.log.debug(f'OOF ensemble: history generations unavailable ({ex})')
+            return []
+        if not individuals:
+            return []
+        try:
+            individuals = sorted(individuals, key=lambda ind: ind.fitness, reverse=True)
+        except (AttributeError, TypeError, ValueError) as ex:
+            self.log.debug(f'OOF ensemble: fitness ranking failed, using insertion order ({ex})')
+        return individuals
+
+    def _supplement_diverse_candidates(self, train_data, existing_families, max_extra: int = 3):
+        """Build up to ``max_extra`` canonical diverse single-model pipelines from the preset.
+
+        Used when the archive yielded fewer than two distinct operation families. The
+        added families are registered in ``existing_families`` in place. All supplements
+        are unfitted templates; their fits are bounded by the shared ensemble deadline.
+        """
+        if max_extra <= 0:
+            return []
+        try:
+            available_operations = self.params.get('available_operations')
+        except (AttributeError, TypeError) as ex:
+            self.log.message(f'OOF ensemble: available operations unavailable ({ex})')
+            return []
+        try:
+            assumption_pipelines = (AssumptionsBuilder.get(train_data)
+                                    .from_operations(available_operations)
+                                    .build())
+        except (ValueError, TypeError, KeyError, AttributeError, RuntimeError) as ex:
+            self.log.message(f'OOF ensemble: canonical supplement build failed ({ex})')
+            return []
+        supplements = []
+        for pipeline in assumption_pipelines:
+            if len(supplements) >= max_extra:
                 break
-            graph = getattr(individual, 'graph', None)
-            if graph is None:
-                continue
-            key = str(graph)
-            if key in seen:
-                continue
-            seen.add(key)
-            try:
-                pipeline = adapter.restore(graph)
-            except (ValueError, TypeError, KeyError, AttributeError, IndexError) as ex:
-                self.log.debug(f'OOF ensemble: cannot restore candidate ({ex})')
-                continue
             if pipeline is None:
                 continue
             family = self._pipeline_family(pipeline)
-            if family is not None and family in families:
+            if family is None or family in existing_families:
                 continue
-            if family is not None:
-                families.add(family)
-            templates.append(pipeline)
-        return templates
+            existing_families.add(family)
+            try:
+                pipeline.unfit()
+            except (AttributeError, TypeError) as ex:
+                self.log.debug(f'OOF ensemble: supplement unfit skipped ({ex})')
+            supplements.append(pipeline)
+        if supplements:
+            self.log.message(f'OOF ensemble: supplemented {len(supplements)} canonical '
+                             f'diverse learners from preset')
+        return supplements
 
     @staticmethod
     def _pipeline_family(pipeline):
