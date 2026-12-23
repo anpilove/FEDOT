@@ -775,34 +775,46 @@ class PipelineSearchSpace(SearchSpace):
                     'type': 'discrete'},
             },
             'catboost': {
-                'iterations': {
+                # NOTE: CatBoost rejects a fit when more than one boosting-round
+                # alias is set (``iterations``/``n_estimators``/``num_boost_round``/
+                # ``num_trees``), and FEDOT's default parameters already carry the
+                # canonical ``num_trees``. Sampling the stale ``iterations`` alias
+                # therefore made every CatBoost trial invalid. We tune the canonical
+                # ``num_trees`` parameter instead. Its scope is bounded so that a
+                # single tuning trial cannot exceed the wall-clock budget.
+                'num_trees': {
                     'hyperopt-dist': hp.randint,
-                    'sampling-scope': [500, 10000],
+                    'sampling-scope': [100, 500],
                     'type': 'discrete'
                 },
                 'learning_rate': {
                     'hyperopt-dist': hp.loguniform,
-                    'sampling-scope': [0.01, 1.0],
+                    'sampling-scope': [0.03, 0.3],
                     'type': 'continuous'
                 },
                 'max_depth': {
                     'hyperopt-dist': hp.uniformint,
-                    'sampling-scope': [4, 10],
+                    'sampling-scope': [4, 7],
                     'type': 'discrete'
                 },
-                'max_leaves': {
-                    'hyperopt-dist': hp.uniformint,
-                    'sampling-scope': [1, 100],
-                    'type': 'discrete'
-                },
+                # NOTE: CatBoost rejects a fit if ``max_leaves`` is set while the
+                # default ``grow_policy`` is ``SymmetricTree`` (``max_leaves`` only
+                # works with ``Lossguide``), which made every CatBoost trial invalid.
+                # We drop the incompatible ``max_leaves`` dimension.
                 'min_data_in_leaf': {
                     'hyperopt-dist': partial(hp.qloguniform, q=1),
                     'sampling-scope': [0, 25],
                     'type': 'discrete'
                 },
-                'border_count': {
+                # NOTE: CatBoost rejects a fit when both ``border_count`` and its
+                # canonical alias ``max_bin`` are set simultaneously, and FEDOT's
+                # default parameters already carry ``max_bin``. Tuning the stale
+                # ``border_count`` alias therefore made every CatBoost trial invalid.
+                # We tune the canonical ``max_bin`` parameter instead, with a scope
+                # bounded to keep every trial fast.
+                'max_bin': {
                     'hyperopt-dist': hp.uniformint,
-                    'sampling-scope': [1, 65535],
+                    'sampling-scope': [16, 64],
                     'type': 'discrete'
                 },
                 'l2_leaf_reg': {
@@ -817,9 +829,12 @@ class PipelineSearchSpace(SearchSpace):
                 }
             },
             'catboostreg': {
-                'iterations': {
+                # See the ``catboost`` entry above: tune the canonical ``num_trees``
+                # alias instead of the conflicting ``iterations`` alias, with a
+                # bounded scope for wall-clock safety.
+                'num_trees': {
                     'hyperopt-dist': hp.randint,
-                    'sampling-scope': [500, 10000],
+                    'sampling-scope': [100, 500],
                     'type': 'discrete'
                 },
                 'learning_rate': {
@@ -829,22 +844,22 @@ class PipelineSearchSpace(SearchSpace):
                 },
                 'max_depth': {
                     'hyperopt-dist': hp.uniformint,
-                    'sampling-scope': [4, 10],
+                    'sampling-scope': [4, 7],
                     'type': 'discrete'
                 },
-                'max_leaves': {
-                    'hyperopt-dist': hp.uniformint,
-                    'sampling-scope': [1, 100],
-                    'type': 'discrete'
-                },
+                # See the ``catboost`` entry above: ``max_leaves`` is incompatible
+                # with the default ``SymmetricTree`` grow policy and is dropped.
                 'min_data_in_leaf': {
                     'hyperopt-dist': partial(hp.qloguniform, q=1),
                     'sampling-scope': [0, 25],
                     'type': 'discrete'
                 },
-                'border_count': {
+                # See the ``catboost`` entry above: tune the canonical ``max_bin``
+                # alias instead of the conflicting ``border_count``, with a bounded
+                # scope for wall-clock safety.
+                'max_bin': {
                     'hyperopt-dist': hp.uniformint,
-                    'sampling-scope': [1, 65535],
+                    'sampling-scope': [16, 64],
                     'type': 'discrete'
                 },
                 'l2_leaf_reg': {
