@@ -1,8 +1,14 @@
+from contextlib import nullcontext
+import time
 import traceback
 from datetime import timedelta
 from typing import Callable, Iterable, Optional, Tuple
 
 import numpy as np
+try:
+    from threadpoolctl import threadpool_limits
+except ImportError:
+    threadpool_limits = None
 from golem.core.log import default_log, is_test_session
 from golem.core.optimisers.fitness import Fitness
 from golem.core.optimisers.objective.objective import Objective, to_fitness
@@ -44,7 +50,8 @@ class PipelineObjectiveEvaluate(ObjectiveEvaluate[Pipeline]):
                  preprocessing_cache: Optional[PreprocessingCache] = None,
                  predictions_cache: Optional[PredictionsCache] = None,
                  eval_n_jobs: int = 1,
-                 do_unfit: bool = True):
+                 do_unfit: bool = True,
+                 eval_deadline: Optional[float] = None):
         super().__init__(objective, eval_n_jobs=eval_n_jobs)
         self._data_producer = data_producer
         self._time_constraint = time_constraint
@@ -54,6 +61,19 @@ class PipelineObjectiveEvaluate(ObjectiveEvaluate[Pipeline]):
         self._predictions_cache = predictions_cache
         self._log = default_log(self)
         self._do_unfit = do_unfit
+        self._eval_deadline = eval_deadline
+
+    def _effective_fold_time_constraint(self) -> Tuple[bool, Optional[timedelta]]:
+        time_constraint = self._time_constraint
+        if self._eval_deadline is None:
+            return False, time_constraint
+        remaining = self._eval_deadline - time.monotonic()
+        if remaining <= 0:
+            return True, timedelta(seconds=0)
+        remaining_td = timedelta(seconds=remaining)
+        if time_constraint is None or remaining_td < time_constraint:
+            return False, remaining_td
+        return False, time_constraint
 
     def evaluate(self, graph: Pipeline) -> Fitness:
         # Seems like a workaround for situation when logger is lost
@@ -64,9 +84,18 @@ class PipelineObjectiveEvaluate(ObjectiveEvaluate[Pipeline]):
         self._log.debug(f'Pipeline {graph_id} fit started')
 
         folds_metrics = []
+        fold_failed = False
         for fold_id, (train_data, test_data) in enumerate(self._data_producer()):
+            deadline_expired, fold_time_constraint = self._effective_fold_time_constraint()
+            if deadline_expired:
+                self._log.warning(f'Pipeline evaluation deadline expired before fold {fold_id}. '
+                                  f'Skipping the pipeline {graph_id}')
+                fold_failed = True
+                break
             try:
-                prepared_pipeline = self.prepare_graph(graph, train_data, fold_id, self._eval_n_jobs)
+                prepared_pipeline = self.prepare_graph(
+                    graph, train_data, fold_id, self._eval_n_jobs, time_constraint=fold_time_constraint
+                )
             except Exception as ex:
                 self._log.warning(f'Unsuccessful pipeline fit during fitness evaluation. '
                                   f'Skipping the pipeline. Exception <{ex}> on {graph_id}')
@@ -75,6 +104,7 @@ class PipelineObjectiveEvaluate(ObjectiveEvaluate[Pipeline]):
                     save_debug_info_for_pipeline(graph, train_data, test_data, ex, stack_trace)
                     if not is_recording_mode() and 'catboost' not in graph.descriptive_id:
                         raise ex
+                fold_failed = True
                 break  # if even one fold fails, the evaluation stops
 
             evaluated_fitness = self._objective(prepared_pipeline,
@@ -90,7 +120,7 @@ class PipelineObjectiveEvaluate(ObjectiveEvaluate[Pipeline]):
                                                              f'Skipping the graph: {graph_id}'))
             if self._do_unfit:
                 graph.unfit()
-        if folds_metrics:
+        if folds_metrics and not fold_failed:
             folds_metrics = tuple(np.mean(folds_metrics, axis=0))  # averages for each metric over folds
             self._log.debug(f'Pipeline {graph_id} with evaluated metrics: {folds_metrics}')
         else:
@@ -103,13 +133,15 @@ class PipelineObjectiveEvaluate(ObjectiveEvaluate[Pipeline]):
         return to_fitness(folds_metrics, self._objective.is_multi_objective)
 
     def prepare_graph(self, graph: Pipeline, train_data: InputData,
-                      fold_id: Optional[int] = None, n_jobs: int = -1) -> Pipeline:
+                      fold_id: Optional[int] = None, n_jobs: int = -1,
+                      time_constraint: Optional[timedelta] = None) -> Pipeline:
         """
         Fit pipeline before metric evaluation can be performed.
         :param graph: pipeline for train & validation
         :param train_data: InputData for training pipeline
         :param fold_id: id of the fold in cross-validation, used for cache requests.
         :param n_jobs: number of parallel jobs for preparation
+        :param time_constraint: optional per-fold fit time limit (defaults to evaluator time_constraint)
         """
         if graph.is_fitted:
             # the expected behaviour for the remote evaluation
@@ -119,13 +151,16 @@ class PipelineObjectiveEvaluate(ObjectiveEvaluate[Pipeline]):
 
         # load preprocessing
         graph.try_load_from_cache(self._operations_cache, self._preprocessing_cache, fold_id)
-        graph.fit(
-            train_data,
-            n_jobs=n_jobs,
-            time_constraint=self._time_constraint,
-            predictions_cache=self._predictions_cache,
-            fold_id=fold_id
-        )
+        effective_time_constraint = self._time_constraint if time_constraint is None else time_constraint
+        pool_ctx = threadpool_limits(limits=n_jobs) if (threadpool_limits is not None and n_jobs > 0) else nullcontext()
+        with pool_ctx:
+            graph.fit(
+                train_data,
+                n_jobs=n_jobs,
+                time_constraint=effective_time_constraint,
+                predictions_cache=self._predictions_cache,
+                fold_id=fold_id
+            )
 
         if self._operations_cache is not None:
             self._operations_cache.save_pipeline(graph, fold_id)

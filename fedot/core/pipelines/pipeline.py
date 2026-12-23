@@ -78,16 +78,22 @@ class Pipeline(GraphDelegate, Serializable):
             OutputData: values predicted on the provided ``input_data``
         """
 
-        time = int(time.total_seconds())
+        timeout_seconds = float(time.total_seconds())
+        if timeout_seconds <= 0:
+            raise TimeoutError(
+                f'Pipeline fitness evaluation time limit is expired (more then {timeout_seconds} seconds)'
+            )
         process_state_dict = {}
         fitted_operations = []
         try:
             func_timeout.func_timeout(
-                time, self._fit,
+                timeout_seconds, self._fit,
                 args=(input_data, process_state_dict, fitted_operations, predictions_cache, fold_id)
             )
         except func_timeout.FunctionTimedOut:
-            raise TimeoutError(f'Pipeline fitness evaluation time limit is expired (more then {time} seconds)')
+            raise TimeoutError(
+                f'Pipeline fitness evaluation time limit is expired (more then {timeout_seconds} seconds)'
+            )
 
         self.computation_time = process_state_dict['computation_time_in_seconds']
         for node_num, _ in enumerate(self.nodes):

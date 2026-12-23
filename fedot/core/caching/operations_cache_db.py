@@ -103,6 +103,7 @@ class OperationsCacheDB(BaseCacheDB):
         with closing(self.connect()) as conn:
             with conn:
                 cur = conn.cursor()
+                cur.execute('PRAGMA journal_mode=WAL;')
                 cur.execute((
                     f'CREATE TABLE IF NOT EXISTS {self._main_table} ('
                     'id TEXT PRIMARY KEY,'

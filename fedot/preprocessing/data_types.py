@@ -488,12 +488,12 @@ def _convert_predict_column_into_desired_type(current_column: pd.Series, types_s
     try:
         converted_column = current_column.astype(current_type)
         if current_type is str:
-            has_comma_and_dot = np.isin(['.', ','], current_column).all()
+            has_comma_and_dot = np.isin(['.', ','], converted_column).all()
             if has_comma_and_dot:
                 # Most likely case: '20,000' must be converted into '20.000'
                 warning = f'Column {current_column.name} contains both "." and ",". Standardize it.'
                 log.warning(warning)
-    except ValueError:
+    except (ValueError, TypeError):
         converted_column = current_column.apply(_process_predict_column_values_one_by_one, current_type=current_type)
     return converted_column
 
@@ -531,17 +531,21 @@ def _generate_list_with_types(columns_types_info: pd.DataFrame,
 def _process_predict_column_values_one_by_one(value, current_type: type):
     """ Process column values one by one and try to convert them into desirable type.
     If not successful replace with np.nan """
+    if value is None or (not isinstance(value, (list, tuple, dict, np.ndarray)) and pd.isna(value)):
+        return np.nan
     new_value = np.nan
     try:
         new_value = current_type(value)
-    except ValueError:
+    except (ValueError, TypeError):
         if isinstance(value, str) and ('.' in value or ',' in value):
             value = value.replace(',', '.')
             try:
                 # Since "10.6" can not be converted to 10 straightforward using int()
                 if current_type is int:
                     new_value = int(float(value))
-            except ValueError:
+                elif current_type is float:
+                    new_value = float(value)
+            except (ValueError, TypeError):
                 pass
     return new_value
 

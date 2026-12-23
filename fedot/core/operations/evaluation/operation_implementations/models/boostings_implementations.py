@@ -19,7 +19,7 @@ from fedot.core.repository.tasks import TaskTypesEnum
 
 
 class FedotXGBoostImplementation(ModelImplementation):
-    __operation_params = ['n_jobs', 'use_eval_set']
+    __operation_params = ['use_eval_set']
 
     def __init__(self, params: Optional[OperationParameters] = None):
         super().__init__(params)
@@ -142,7 +142,7 @@ class FedotXGBoostRegressionImplementation(FedotXGBoostImplementation):
 
 
 class FedotLightGBMImplementation(ModelImplementation):
-    __operation_params = ['n_jobs', 'use_eval_set', 'enable_categorical']
+    __operation_params = ['use_eval_set', 'enable_categorical']
 
     def __init__(self, params: Optional[OperationParameters] = None):
         super().__init__(params)

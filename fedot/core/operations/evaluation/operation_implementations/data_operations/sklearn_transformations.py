@@ -1,3 +1,4 @@
+from copy import copy
 import random
 from typing import Optional, Union
 
@@ -57,9 +58,16 @@ class ComponentAnalysisImplementation(DataOperationImplementation):
             features = self.preprocess_input(input_data)
             try:
                 self.pca.fit(features)
+            except TimeoutError:
+                raise
             except Exception as e:
                 self.log.info(f'Switched from {type(self.pca).__name__} to default PCA on fit stage due to {e}')
-                self.pca = PCA()
+                fallback_components = self.params.get('n_components')
+                if isinstance(fallback_components, int):
+                    fallback_components = min(fallback_components, self.number_of_samples, self.number_of_features)
+                    self.pca = PCA(n_components=fallback_components)
+                else:
+                    self.pca = PCA()
                 self.pca.fit(features)
 
         return self.pca
@@ -123,7 +131,14 @@ class ComponentAnalysisImplementation(DataOperationImplementation):
         """
 
         _, n_cols = output_data.predict.shape
-        output_data.supplementary_data.col_type_ids['features'] = np.array([TYPE_TO_ID[float]] * n_cols)
+        output_data.supplementary_data = copy(output_data.supplementary_data)
+        col_type_ids = dict(output_data.supplementary_data.col_type_ids or {})
+        col_type_ids['features'] = np.array([TYPE_TO_ID[float]] * n_cols)
+        output_data.supplementary_data.col_type_ids = col_type_ids
+        output_data.numerical_idx = np.arange(n_cols)
+        output_data.categorical_idx = np.array([], dtype=int)
+        output_data.encoded_idx = None
+        output_data.features_names = np.array([f'comp_{i}' for i in range(n_cols)])
         return output_data
 
 
@@ -198,9 +213,20 @@ class FastICAImplementation(ComponentAnalysisImplementation):
         params: OperationParameters with the hyperparameters
     """
 
+    DEFAULT_MAX_COMPONENTS = 20
+
     def __init__(self, params: Optional[OperationParameters]):
         super().__init__(params)
         self.pca = FastICA(**self.params.to_dict())
+
+    def check_and_correct_params(self, is_ts_data: bool = False):
+        max_valid_components = min(self.number_of_samples, self.number_of_features)
+        n_components = self.params.get('n_components')
+        if n_components is None:
+            self.params.update(n_components=min(self.DEFAULT_MAX_COMPONENTS, max_valid_components))
+        elif isinstance(n_components, int) and n_components > max_valid_components:
+            self.params.update(n_components=max_valid_components)
+        super().check_and_correct_params(is_ts_data=is_ts_data)
 
 
 class PolyFeaturesImplementation(EncodedInvariantImplementation):
