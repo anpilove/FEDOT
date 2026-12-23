@@ -1,14 +1,9 @@
-from contextlib import nullcontext
 import time
 import traceback
 from datetime import timedelta
 from typing import Callable, Iterable, Optional, Tuple
 
 import numpy as np
-try:
-    from threadpoolctl import threadpool_limits
-except ImportError:
-    threadpool_limits = None
 from golem.core.log import default_log, is_test_session
 from golem.core.optimisers.fitness import Fitness
 from golem.core.optimisers.objective.objective import Objective, to_fitness
@@ -20,6 +15,7 @@ from fedot.core.caching.predictions_cache import PredictionsCache
 from fedot.core.data.data import InputData
 from fedot.core.operations.model import Model
 from fedot.core.pipelines.pipeline import Pipeline
+from fedot.core.pipelines.tuning.thread_governance import native_thread_limits
 from fedot.utilities.debug import is_recording_mode, save_debug_info_for_pipeline
 
 DataSource = Callable[[], Iterable[Tuple[InputData, InputData]]]
@@ -51,7 +47,8 @@ class PipelineObjectiveEvaluate(ObjectiveEvaluate[Pipeline]):
                  predictions_cache: Optional[PredictionsCache] = None,
                  eval_n_jobs: int = 1,
                  do_unfit: bool = True,
-                 eval_deadline: Optional[float] = None):
+                 eval_deadline: Optional[float] = None,
+                 n_concurrent_fits: int = 1):
         super().__init__(objective, eval_n_jobs=eval_n_jobs)
         self._data_producer = data_producer
         self._time_constraint = time_constraint
@@ -62,6 +59,10 @@ class PipelineObjectiveEvaluate(ObjectiveEvaluate[Pipeline]):
         self._log = default_log(self)
         self._do_unfit = do_unfit
         self._eval_deadline = eval_deadline
+        # Number of fits that are executed concurrently by the caller.  It is
+        # used to split the ``n_jobs`` thread budget across concurrent fits so
+        # that nested native pools (OpenMP/BLAS) never oversubscribe the CPUs.
+        self._n_concurrent_fits = max(1, int(n_concurrent_fits or 1))
 
     def _effective_fold_time_constraint(self) -> Tuple[bool, Optional[timedelta]]:
         time_constraint = self._time_constraint
@@ -152,8 +153,8 @@ class PipelineObjectiveEvaluate(ObjectiveEvaluate[Pipeline]):
         # load preprocessing
         graph.try_load_from_cache(self._operations_cache, self._preprocessing_cache, fold_id)
         effective_time_constraint = self._time_constraint if time_constraint is None else time_constraint
-        pool_ctx = threadpool_limits(limits=n_jobs) if (threadpool_limits is not None and n_jobs > 0) else nullcontext()
-        with pool_ctx:
+        with native_thread_limits(n_jobs=n_jobs, n_concurrent_fits=self._n_concurrent_fits,
+                                  log=self._log):
             graph.fit(
                 train_data,
                 n_jobs=n_jobs,
