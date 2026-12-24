@@ -26,12 +26,14 @@ def default_fedot_data_dir() -> str:
     """ Returns the folder where all the output data
     is recorded to. Default: home/FEDOT
     """
-    temp_dir = Path("/tmp" if platform.system() == "Darwin" else tempfile.gettempdir())
+    explicit_dir = os.environ.get('FEDOT_DATA_DIR')
+    if explicit_dir:
+        os.makedirs(explicit_dir, exist_ok=True)
+        return explicit_dir
+    env_tmp = os.environ.get('TMPDIR') or os.environ.get('TEMP') or os.environ.get('TMP')
+    temp_dir = Path(env_tmp) if env_tmp else Path("/tmp" if platform.system() == "Darwin" else tempfile.gettempdir())
     default_data_path = os.path.join(temp_dir, 'FEDOT')
-
-    if 'FEDOT' not in os.listdir(temp_dir):
-        os.mkdir(default_data_path)
-
+    os.makedirs(default_data_path, exist_ok=True)
     return default_data_path
 
 

@@ -5,8 +5,9 @@ from typing import List, Optional, Sequence, Tuple, Union
 
 from golem.core.log import default_log
 from golem.core.optimisers.opt_history_objects.opt_history import OptHistory
-from golem.core.tuning.simultaneous import SimultaneousTuner
+from fedot.core.pipelines.tuning.validity_tuner import ValidityAwareSimultaneousTuner
 
+from fedot.api.api_utils.assumptions.assumptions_builder import AssumptionsBuilder
 from fedot.api.api_utils.assumptions.assumptions_handler import AssumptionsHandler
 from fedot.api.api_utils.params import ApiParams
 from fedot.api.time import ApiTime
@@ -15,6 +16,7 @@ from fedot.core.caching.preprocessing_cache import PreprocessingCache
 from fedot.core.caching.predictions_cache import PredictionsCache
 from fedot.core.composer.composer_builder import ComposerBuilder
 from fedot.core.composer.gp_composer.gp_composer import GPComposer
+from fedot.core.composer.oof_ensemble import build_oof_greedy_ensemble
 from fedot.core.constants import DEFAULT_TUNING_ITERATIONS_NUMBER
 from fedot.core.data.data import InputData
 from fedot.core.pipelines.pipeline import Pipeline
@@ -84,13 +86,23 @@ class ApiComposer:
                 fitted_assumption
             )
 
+        # Reserve a bounded slice of the remaining budget for the post-hoc OOF archive ensemble
+        self._ensemble_reserve_s = self._ensemble_time_reserve()
+
         if with_tuning:
             with fedot_composer_timer.launch_tuning('composing'):
                 best_pipeline = self.tune_final_pipeline(train_data, best_pipeline)
 
+        ensemble_pipeline = self.build_oof_archive_ensemble(train_data, best_pipeline, gp_composer)
+        if ensemble_pipeline is not None:
+            best_pipeline = ensemble_pipeline
+
         if gp_composer.history:
             adapter = self.params.graph_generation_params.adapter
-            gp_composer.history.tuning_result = adapter.adapt(best_pipeline)
+            try:
+                gp_composer.history.tuning_result = adapter.adapt(best_pipeline)
+            except (ValueError, TypeError, KeyError, AttributeError) as ex:
+                self.log.message(f'Could not adapt final model to history tuning_result: {ex}')
         # enforce memory cleaning
         gc.collect()
 
@@ -165,8 +177,11 @@ class ApiComposer:
     def tune_final_pipeline(self, train_data: InputData, pipeline_gp_composed: Pipeline) -> Pipeline:
         """ Launch tuning procedure for obtained pipeline by composer """
         timeout_for_tuning = abs(self.timer.determine_resources_for_tuning()) / 60
+        reserve_s = getattr(self, '_ensemble_reserve_s', 0.0) or 0.0
+        if reserve_s > 0:
+            timeout_for_tuning = max(0.0, timeout_for_tuning - reserve_s / 60.0)
         tuner = (TunerBuilder(self.params.task)
-                 .with_tuner(SimultaneousTuner)
+                 .with_tuner(ValidityAwareSimultaneousTuner)
                  .with_metric(self.metrics[0])
                  .with_iterations(DEFAULT_TUNING_ITERATIONS_NUMBER)
                  .with_timeout(datetime.timedelta(minutes=timeout_for_tuning))
@@ -189,3 +204,205 @@ class ApiComposer:
             tuned_pipeline = pipeline_gp_composed
         self.was_tuned = tuner.was_tuned
         return tuned_pipeline
+
+    def _ensemble_time_reserve(self) -> float:
+        """Seconds reserved for the post-hoc OOF archive ensemble (0.0 disables it)."""
+        if self.timer is None:
+            return 0.0
+        try:
+            remaining = self.timer.determine_resources_for_tuning()
+        except (ValueError, TypeError, AttributeError) as ex:
+            self.log.message(f'OOF ensemble reserve not computed: {ex}')
+            return 0.0
+        if not remaining or remaining <= 0:
+            return 0.0
+        reserve = min(0.15 * float(remaining), 480.0)
+        if reserve < 3.0:
+            return 0.0
+        return reserve
+
+    def build_oof_archive_ensemble(self, train_data, leader_pipeline, gp_composer):
+        """Build a greedy OOF archive ensemble over evaluated candidates (or ``None``)."""
+        reserve = getattr(self, '_ensemble_reserve_s', 0.0) or 0.0
+        if reserve <= 0 or leader_pipeline is None:
+            return None
+        try:
+            candidates = self._collect_oof_candidates(gp_composer, leader_pipeline, train_data)
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError) as ex:
+            self.log.message(f'OOF ensemble candidate collection skipped: {ex}')
+            return None
+        if len(candidates) < 2:
+            return None
+        try:
+            cv_folds = int(self.params.data.get('cv_folds') or 3)
+        except (AttributeError, TypeError, ValueError):
+            cv_folds = 3
+        max_fit_time = None
+        try:
+            constraint = self.params.composer_requirements.max_graph_fit_time
+            if constraint is not None:
+                max_fit_time = constraint.total_seconds()
+        except (AttributeError, TypeError):
+            max_fit_time = None
+        try:
+            ensemble = build_oof_greedy_ensemble(
+                candidate_pipelines=candidates,
+                train_data=train_data,
+                task=self.params.task,
+                time_budget_s=reserve,
+                n_folds=cv_folds,
+                n_jobs=self.params.n_jobs,
+                log=self.log,
+                max_fit_time=max_fit_time,
+            )
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError, RuntimeError) as ex:
+            self.log.message(f'OOF ensemble build skipped: {ex}')
+            return None
+        if ensemble is not None:
+            self.log.message('OOF greedy archive ensemble constructed over evaluated candidates')
+        return ensemble
+
+    def _collect_oof_candidates(self, gp_composer, leader_pipeline, train_data,
+                                k_candidates: int = 5):
+        """Collect structurally diverse unfitted candidate pipelines.
+
+        Candidates are drawn from the evaluated ``OptHistory`` individuals ranked by their
+        best CV fitness (best first) -- not by evaluation order -- while enforcing one
+        pipeline per operation family so the OOF archive ensemble blends genuinely
+        different learners. When the search produced fewer than two distinct families
+        (e.g. evolution was skipped on large tables, ``generations_after_initial == 0``),
+        the collection is supplemented with canonical diverse single-model pipelines from
+        the preset. Every supplement is still fitted and scored strictly inside the shared
+        ensemble deadline, so no extra wall-clock is consumed beyond the existing reserve.
+        """
+        templates = []
+        families = set()
+        seen = set()
+        try:
+            leader_template = deepcopy(leader_pipeline)
+            leader_template.unfit()
+            templates.append(leader_template)
+            seen.add(str(getattr(leader_template, 'graph', leader_template)))
+            leader_family = self._pipeline_family(leader_template)
+            if leader_family is not None:
+                families.add(leader_family)
+        except (AttributeError, TypeError, ValueError) as ex:
+            self.log.message(f'OOF ensemble: leader clone failed ({ex})')
+
+        individuals = self._ranked_history_individuals(gp_composer)
+        adapter = None
+        if individuals:
+            try:
+                adapter = gp_composer.optimizer.graph_generation_params.adapter
+            except (AttributeError, TypeError) as ex:
+                self.log.message(f'OOF ensemble: adapter unavailable ({ex})')
+        if adapter is not None:
+            for individual in individuals:
+                if len(templates) >= k_candidates + 1:
+                    break
+                graph = getattr(individual, 'graph', None)
+                if graph is None:
+                    continue
+                key = str(graph)
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    pipeline = adapter.restore(graph)
+                except (ValueError, TypeError, KeyError, AttributeError, IndexError) as ex:
+                    self.log.debug(f'OOF ensemble: cannot restore candidate ({ex})')
+                    continue
+                if pipeline is None:
+                    continue
+                family = self._pipeline_family(pipeline)
+                if family is not None and family in families:
+                    continue
+                if family is not None:
+                    families.add(family)
+                templates.append(pipeline)
+
+        if len(families) < 2:
+            templates.extend(self._supplement_diverse_candidates(train_data, families))
+        return templates
+
+    def _ranked_history_individuals(self, gp_composer):
+        """Return evaluated history individuals sorted by best fitness (best first).
+
+        Uses GOLEM's semantic ``Fitness`` ordering (``greater`` means ``better``),
+        which already accounts for the metric direction, so no manual min/max branch
+        is needed. Falls back to insertion order if ranking raises.
+        """
+        history = getattr(gp_composer, 'history', None)
+        if history is None:
+            return []
+        individuals = []
+        try:
+            for generation in history.generations:
+                individuals.extend(list(generation))
+        except (AttributeError, TypeError) as ex:
+            self.log.debug(f'OOF ensemble: history generations unavailable ({ex})')
+            return []
+        if not individuals:
+            return []
+        try:
+            individuals = sorted(individuals, key=lambda ind: ind.fitness, reverse=True)
+        except (AttributeError, TypeError, ValueError) as ex:
+            self.log.debug(f'OOF ensemble: fitness ranking failed, using insertion order ({ex})')
+        return individuals
+
+    def _supplement_diverse_candidates(self, train_data, existing_families, max_extra: int = 3):
+        """Build up to ``max_extra`` canonical diverse single-model pipelines from the preset.
+
+        Used when the archive yielded fewer than two distinct operation families. The
+        added families are registered in ``existing_families`` in place. All supplements
+        are unfitted templates; their fits are bounded by the shared ensemble deadline.
+        """
+        if max_extra <= 0:
+            return []
+        try:
+            available_operations = self.params.get('available_operations')
+        except (AttributeError, TypeError) as ex:
+            self.log.message(f'OOF ensemble: available operations unavailable ({ex})')
+            return []
+        try:
+            assumption_pipelines = (AssumptionsBuilder.get(train_data)
+                                    .from_operations(available_operations)
+                                    .build())
+        except (ValueError, TypeError, KeyError, AttributeError, RuntimeError) as ex:
+            self.log.message(f'OOF ensemble: canonical supplement build failed ({ex})')
+            return []
+        supplements = []
+        for pipeline in assumption_pipelines:
+            if len(supplements) >= max_extra:
+                break
+            if pipeline is None:
+                continue
+            family = self._pipeline_family(pipeline)
+            if family is None or family in existing_families:
+                continue
+            existing_families.add(family)
+            try:
+                pipeline.unfit()
+            except (AttributeError, TypeError) as ex:
+                self.log.debug(f'OOF ensemble: supplement unfit skipped ({ex})')
+            supplements.append(pipeline)
+        if supplements:
+            self.log.message(f'OOF ensemble: supplemented {len(supplements)} canonical '
+                             f'diverse learners from preset')
+        return supplements
+
+    @staticmethod
+    def _pipeline_family(pipeline):
+        nodes = getattr(pipeline, 'nodes', None)
+        if not nodes:
+            return None
+        try:
+            roots = [node for node in nodes if not getattr(node, 'nodes_from', None)]
+            node = roots[-1] if roots else nodes[-1]
+            content = getattr(node, 'content', None)
+            if isinstance(content, dict) and content.get('name'):
+                return content['name']
+            operation = getattr(node, 'operation', None)
+            return getattr(operation, 'operation_type', None)
+        except (AttributeError, IndexError, TypeError):
+            return None
